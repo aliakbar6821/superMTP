@@ -1,0 +1,266 @@
+name: Build SuperMTP
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_devkit:
+        description: 'Build full offline DevKit'
+        required: true
+        default: 'false'
+        type: boolean
+
+jobs:
+
+  build-app:
+    name: Build App
+    runs-on: windows-latest
+    steps:
+
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET 8
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '8.0.x'
+
+    - name: Restore
+      run: dotnet restore SuperMTP.sln
+
+    - name: Build
+      run: dotnet build SuperMTP.sln -c Release --no-restore
+
+    - name: Publish App
+      run: |
+        dotnet publish src/SuperMTP.App/SuperMTP.App.csproj `
+          -c Release -r win-x64 --self-contained false `
+          -p:PublishSingleFile=true -p:DebugType=none `
+          --no-restore --output ./dist/
+
+    - name: Publish Proxy
+      run: |
+        dotnet publish src/SuperMTP.SendToProxy/SuperMTP.SendToProxy.csproj `
+          -c Release -r win-x64 --self-contained false `
+          -p:PublishSingleFile=true -p:DebugType=none `
+          --no-restore --output ./dist/
+
+    - name: Create release package
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory -Path ./release -Force
+        Copy-Item ./dist/SuperMTP.App.exe ./release/
+        Copy-Item ./dist/SuperMTP.SendToProxy.exe ./release/
+
+        $bat = "@echo off`r`n"
+        $bat += "set DEST=%LOCALAPPDATA%\SuperMTP`r`n"
+        $bat += "if not exist `"%DEST%`" mkdir `"%DEST%`"`r`n"
+        $bat += "copy /Y SuperMTP.App.exe `"%DEST%\`"`r`n"
+        $bat += "copy /Y SuperMTP.SendToProxy.exe `"%DEST%\`"`r`n"
+        $bat += "powershell -Command `"`$ws=New-Object -ComObject WScript.Shell;`$s=`$ws.CreateShortcut(`$env:APPDATA+'\Microsoft\Windows\SendTo\SuperMTP.lnk');`$s.TargetPath=`$env:LOCALAPPDATA+'\SuperMTP\SuperMTP.SendToProxy.exe';`$s.Save()`"`r`n"
+        $bat += "reg add `"HKCU\Software\Microsoft\Windows\CurrentVersion\Run`" /v SuperMTP /t REG_SZ /d `"\`"%DEST%\SuperMTP.App.exe\`"`" /f`r`n"
+        $bat += "start `"`" `"%DEST%\SuperMTP.App.exe`"`r`n"
+        $bat += "echo Done! SuperMTP installed.`r`n"
+        $bat += "pause`r`n"
+        Set-Content ./release/install.bat -Value $bat -Encoding ASCII
+
+        Compress-Archive -Path ./release/* `
+          -DestinationPath SuperMTP-App.zip `
+          -CompressionLevel Optimal
+
+        $mb = [math]::Round((Get-Item SuperMTP-App.zip).Length/1MB, 2)
+        Write-Host "Package size: $mb MB"
+
+    - name: Upload app artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: SuperMTP-App
+        path: SuperMTP-App.zip
+        retention-days: 90
+        compression-level: 0
+
+  build-devkit:
+    name: Build Offline DevKit
+    runs-on: windows-latest
+    needs: build-app
+    if: ${{ github.event.inputs.build_devkit == 'true' }}
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup .NET 8
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '8.0.x'
+
+    - name: Create folders
+      shell: pwsh
+      run: |
+        @('DevKit\dotnet-sdk','DevKit\nuget-cache',
+          'DevKit\project\src','DevKit\output',
+          'DevKit\scripts') | ForEach-Object {
+          New-Item -ItemType Directory -Path $_ -Force | Out-Null
+        }
+
+    - name: Copy and trim .NET SDK
+      shell: pwsh
+      run: |
+        $src = Split-Path (Get-Command dotnet).Source
+        Copy-Item "$src\*" DevKit\dotnet-sdk\ -Recurse -Force
+        @('*linux*','*osx*','*Mono*','*AspNet*') | ForEach-Object {
+          Get-Item "DevKit\dotnet-sdk\packs\$_" -EA 0 |
+            Remove-Item -Recurse -Force -EA 0
+        }
+        Get-Item 'DevKit\dotnet-sdk\templates' -EA 0 |
+          Remove-Item -Recurse -Force -EA 0
+        Get-ChildItem DevKit\dotnet-sdk -Recurse -Filter *.xml |
+          Where-Object { $_.Length -gt 100KB } |
+          Remove-Item -Force
+        Get-ChildItem DevKit\dotnet-sdk -Recurse -Filter *.pdb |
+          Remove-Item -Force
+        $mb = [math]::Round(
+          (Get-ChildItem DevKit\dotnet-sdk -Recurse |
+           Measure-Object Length -Sum).Sum/1MB, 1)
+        Write-Host "SDK: $mb MB"
+
+    - name: Cache NuGet packages
+      shell: pwsh
+      run: |
+        $env:NUGET_PACKAGES = "$PWD\DevKit\nuget-cache"
+        dotnet restore SuperMTP.sln --packages DevKit\nuget-cache
+
+    - name: Build and output
+      shell: pwsh
+      run: |
+        $env:NUGET_PACKAGES = "$PWD\DevKit\nuget-cache"
+        dotnet build SuperMTP.sln -c Release --no-restore
+        dotnet publish src/SuperMTP.App/SuperMTP.App.csproj `
+          -c Release -r win-x64 --self-contained false `
+          -p:PublishSingleFile=true `
+          --output DevKit\output --no-restore
+        dotnet publish src/SuperMTP.SendToProxy/SuperMTP.SendToProxy.csproj `
+          -c Release -r win-x64 --self-contained false `
+          -p:PublishSingleFile=true `
+          --output DevKit\output --no-restore
+
+    - name: Copy source
+      shell: pwsh
+      run: |
+        Copy-Item src -Destination DevKit\project\src -Recurse -Force
+        Copy-Item SuperMTP.sln DevKit\project\
+        Copy-Item global.json  DevKit\project\
+        $nc = '<?xml version="1.0" encoding="utf-8"?><configuration>'
+        $nc += '<packageSources><clear />'
+        $nc += '<add key="offline" value="..\nuget-cache" />'
+        $nc += '</packageSources></configuration>'
+        Set-Content DevKit\project\NuGet.Config -Value $nc
+
+    - name: Create scripts
+      shell: pwsh
+      run: |
+        $b  = "@echo off`r`n"
+        $b += "set K=%~dp0..`r`n"
+        $b += "set PATH=%K%\dotnet-sdk;%PATH%`r`n"
+        $b += "set NUGET_PACKAGES=%K%\nuget-cache`r`n"
+        $b += "set DOTNET_CLI_TELEMETRY_OPTOUT=1`r`n"
+        $b += "cd /d %K%\project`r`n"
+        $b += "dotnet restore SuperMTP.sln`r`n"
+        $b += "dotnet build SuperMTP.sln -c Release --no-restore`r`n"
+        $b += "dotnet publish src/SuperMTP.App/SuperMTP.App.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true --output %K%\output --no-restore`r`n"
+        $b += "echo Build done! & pause`r`n"
+        Set-Content DevKit\scripts\build.bat -Value $b -Encoding ASCII
+
+        $r  = "@echo off`r`n"
+        $r += "start `"`" `"%~dp0..\output\SuperMTP.App.exe`"`r`n"
+        Set-Content DevKit\scripts\run.bat -Value $r -Encoding ASCII
+
+        $i  = "@echo off`r`n"
+        $i += "set K=%~dp0..`r`n"
+        $i += "setx DOTNET_ROOT `"%K%\dotnet-sdk`" >nul`r`n"
+        $i += "setx DOTNET_CLI_TELEMETRY_OPTOUT 1 >nul`r`n"
+        $i += "for /f `"tokens=2*`" %%a in ('reg query HKCU\Environment /v PATH 2^>nul') do set P=%%b`r`n"
+        $i += "setx PATH `"%K%\dotnet-sdk;%P%`" >nul`r`n"
+        $i += "echo Done - open a new command prompt & pause`r`n"
+        Set-Content DevKit\scripts\install.bat -Value $i -Encoding ASCII
+
+    - name: Size report
+      shell: pwsh
+      run: |
+        $total = 0
+        foreach ($d in 'DevKit\dotnet-sdk',
+                        'DevKit\nuget-cache',
+                        'DevKit\output') {
+          $b = (Get-ChildItem $d -Recurse -EA 0 |
+                Measure-Object Length -Sum).Sum
+          $total += $b
+          Write-Host "$d : $([math]::Round($b/1MB,1)) MB"
+        }
+        Write-Host "TOTAL: $([math]::Round($total/1MB,1)) MB"
+
+    - name: Compress
+      shell: pwsh
+      run: |
+        $z = 'C:\Program Files\7-Zip\7z.exe'
+        if (Test-Path $z) {
+          & $z a -t7z SuperMTP-DevKit.7z DevKit\* `
+            -mx=9 -mfb=273 -ms=on -md=64m -mmt=on -r
+          Write-Host "7z: $([math]::Round(
+            (Get-Item SuperMTP-DevKit.7z).Length/1MB,1)) MB"
+        }
+        Compress-Archive -Path DevKit\* `
+          -DestinationPath SuperMTP-DevKit.zip `
+          -CompressionLevel Optimal
+        Write-Host "ZIP: $([math]::Round(
+          (Get-Item SuperMTP-DevKit.zip).Length/1MB,1)) MB"
+
+    - name: Upload DevKit
+      uses: actions/upload-artifact@v4
+      with:
+        name: SuperMTP-DevKit
+        path: |
+          SuperMTP-DevKit.7z
+          SuperMTP-DevKit.zip
+        retention-days: 90
+        compression-level: 0
+
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [build-app]
+    if: always() && needs.build-app.result == 'success'
+    permissions:
+      contents: write
+    steps:
+
+    - uses: actions/download-artifact@v4
+      with:
+        path: ./artifacts
+
+    - name: Release
+      uses: softprops/action-gh-release@v1
+      with:
+        tag_name: v1.${{ github.run_number }}
+        name: SuperMTP Build ${{ github.run_number }}
+        body: |
+          ## Download
+
+          | File | Use for |
+          |------|---------|
+          | SuperMTP-App.zip | Just run the app |
+          | SuperMTP-DevKit.7z | Code offline (download at night) |
+          | SuperMTP-DevKit.zip | Same, no 7-Zip needed |
+
+          ## Install App
+          1. Download SuperMTP-App.zip
+          2. Extract anywhere
+          3. Run install.bat
+
+          ## Install DevKit
+          1. Download SuperMTP-DevKit.7z at night
+          2. Extract to C:\SuperMTP-DevKit\
+          3. Run scripts\install.bat
+          4. Run scripts\build.bat
+        files: ./artifacts/**/*
+        fail_on_unmatched_files: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

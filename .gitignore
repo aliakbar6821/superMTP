@@ -1,0 +1,14 @@
+bin/
+obj/
+output/
+publish/
+dist/
+.vs/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+packages/
+*.nupkg
+*.log
+TestResults/
